@@ -31,6 +31,7 @@ func TestErofs(t *testing.T) {
 		{"FileSizes", erofstest.FileSizes, nil},
 		{"UIDGIDValues", erofstest.UIDGIDValues, nil},
 		{"LongXattrs", erofstest.LongXattrs, erofstest.XattrPrefixFlags()},
+		{"SeekReadAt", erofstest.SeekReadAt, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, cc := range []struct {
