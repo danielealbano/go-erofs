@@ -3,6 +3,7 @@ package erofs_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -24,19 +25,49 @@ type fuzzImage struct {
 	dirs  []string // valid directory paths (no leading slash)
 }
 
+// errFuzzSkip is the sentinel returned by buildFuzzImage when an environment
+// prerequisite (e.g. mkfs.erofs) is missing, so the calling test should
+// t.Skipf rather than t.Fatal. Wrapped via fmt.Errorf so callers can use
+// errors.Is(err, errFuzzSkip).
+var errFuzzSkip = errors.New("fuzz image prerequisite missing")
+
 var (
 	fuzzFlat     fuzzImage
 	fuzzFlatOnce sync.Once
+	fuzzFlatErr  error
 
 	fuzzNested     fuzzImage
 	fuzzNestedOnce sync.Once
+	fuzzNestedErr  error
 
 	fuzzDeep     fuzzImage
 	fuzzDeepOnce sync.Once
+	fuzzDeepErr  error
 
 	fuzzWide     fuzzImage
 	fuzzWideOnce sync.Once
+	fuzzWideErr  error
 )
+
+// resolveFuzzImage finalises the result of a sync.Once-cached fuzz image
+// build for the currently-running test. We deliberately keep all
+// testing.TB-side calls (t.Skipf, t.Fatal) OUTSIDE the sync.Once body:
+// t.Skipf invokes runtime.Goexit, which would unwind the Once.Do closure
+// while still running its deferred "mark done" — leaving subsequent
+// callers with a zero-valued fuzzImage and a panic on first dereference.
+// Instead, the build path stores any error in a package-level variable
+// and we route it to the per-test t here.
+func resolveFuzzImage(t testing.TB, img fuzzImage, err error) fuzzImage {
+	t.Helper()
+	if err == nil {
+		return img
+	}
+	if errors.Is(err, errFuzzSkip) {
+		t.Skipf("skipping: %v", err)
+	}
+	t.Fatalf("fuzz image build failed: %v", err)
+	return fuzzImage{} // unreachable
+}
 
 func initFuzzFlat(t testing.TB) fuzzImage {
 	fuzzFlatOnce.Do(func() {
@@ -54,9 +85,9 @@ func initFuzzFlat(t testing.TB) fuzzImage {
 		entries = append(entries, tc.File("/empty", []byte{}, 0644))
 		files = append(files, "empty")
 
-		fuzzFlat = buildFuzzImage(t, entries, files, []string{"."})
+		fuzzFlat, fuzzFlatErr = buildFuzzImage(entries, files, []string{"."})
 	})
-	return fuzzFlat
+	return resolveFuzzImage(t, fuzzFlat, fuzzFlatErr)
 }
 
 func initFuzzNested(t testing.TB) fuzzImage {
@@ -82,9 +113,9 @@ func initFuzzNested(t testing.TB) fuzzImage {
 			}
 		}
 
-		fuzzNested = buildFuzzImage(t, entries, files, append([]string{"."}, dirs...))
+		fuzzNested, fuzzNestedErr = buildFuzzImage(entries, files, append([]string{"."}, dirs...))
 	})
-	return fuzzNested
+	return resolveFuzzImage(t, fuzzNested, fuzzNestedErr)
 }
 
 func initFuzzDeep(t testing.TB) fuzzImage {
@@ -118,9 +149,9 @@ func initFuzzDeep(t testing.TB) fuzzImage {
 		entries = append(entries, tc.Symlink("d4/d5/file0.dat", "/d0/d1/d2/d3/link"))
 		files = append(files, "d0/d1/d2/d3/link")
 
-		fuzzDeep = buildFuzzImage(t, entries, files, append([]string{"."}, dirs...))
+		fuzzDeep, fuzzDeepErr = buildFuzzImage(entries, files, append([]string{"."}, dirs...))
 	})
-	return fuzzDeep
+	return resolveFuzzImage(t, fuzzDeep, fuzzDeepErr)
 }
 
 func initFuzzWide(t testing.TB) fuzzImage {
@@ -141,16 +172,25 @@ func initFuzzWide(t testing.TB) fuzzImage {
 			files = append(files, fname)
 		}
 
-		fuzzWide = buildFuzzImage(t, entries, files, append([]string{"."}, dirs...))
+		fuzzWide, fuzzWideErr = buildFuzzImage(entries, files, append([]string{"."}, dirs...))
 	})
-	return fuzzWide
+	return resolveFuzzImage(t, fuzzWide, fuzzWideErr)
 }
 
-func buildFuzzImage(t testing.TB, entries []erofstest.WriterToTar, files, dirs []string) fuzzImage {
-	t.Helper()
-
+// buildFuzzImage materialises an erofs image to disk and returns an open
+// fs.FS-rooted handle. It returns (zeroImage, err) on failure; if the failure
+// is due to a missing prerequisite (mkfs.erofs binary) the wrapped error
+// satisfies errors.Is(err, errFuzzSkip) so the caller can route to t.Skipf.
+//
+// This function MUST NOT call any testing.TB-side helper (t.Skipf, t.Fatal,
+// t.Helper). It is invoked from inside a sync.Once.Do closure by initFuzz*;
+// any runtime.Goexit triggered by the testing package would unwind the
+// closure while leaving the once marked done, with the global fuzzImage
+// at its zero value — and every subsequent caller would dereference a nil
+// fsys. Errors are returned to the caller and routed via resolveFuzzImage.
+func buildFuzzImage(entries []erofstest.WriterToTar, files, dirs []string) (fuzzImage, error) {
 	if _, err := erofstest.CheckMkfsVersion("1.0"); err != nil {
-		t.Skipf("skipping: %v", err)
+		return fuzzImage{}, fmt.Errorf("%w: %v", errFuzzSkip, err)
 	}
 
 	wt := erofstest.TarAll(entries...)
@@ -163,22 +203,23 @@ func buildFuzzImage(t testing.TB, entries []erofstest.WriterToTar, files, dirs [
 	// automatic cleanup fails because the file is still open.
 	dir, err := os.MkdirTemp("", "fuzz-erofs-*")
 	if err != nil {
-		t.Fatal(err)
+		return fuzzImage{}, fmt.Errorf("mkdir temp: %w", err)
 	}
 	path := filepath.Join(dir, "fuzz.erofs")
 	if err := erofstest.ConvertTarErofs(context.Background(), tarStream, path, "", nil); err != nil {
-		t.Fatal(err)
+		return fuzzImage{}, fmt.Errorf("convert tar: %w", err)
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		t.Fatal(err)
+		return fuzzImage{}, fmt.Errorf("open image: %w", err)
 	}
 	fsys, err := erofs.Open(f)
 	if err != nil {
-		t.Fatal(err)
+		_ = f.Close()
+		return fuzzImage{}, fmt.Errorf("erofs.Open: %w", err)
 	}
 
-	return fuzzImage{fsys: fsys, files: files, dirs: dirs}
+	return fuzzImage{fsys: fsys, files: files, dirs: dirs}, nil
 }
 
 // pathSeeds returns interesting path strings to seed fuzzing beyond the
