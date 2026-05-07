@@ -1169,9 +1169,11 @@ func (b *file) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func (b *file) Close() error {
-	if b.info != nil && b.info.cached != nil {
-		b.img.putBlock(b.info.cached)
-		b.info.cached = nil
+	// Sync with any concurrent first-time resolveInode via infoOnce.
+	info, _ := b.readInfo()
+	if info != nil && info.cached != nil {
+		b.img.putBlock(info.cached)
+		info.cached = nil
 	}
 	return nil
 }

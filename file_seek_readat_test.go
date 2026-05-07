@@ -6,6 +6,7 @@ import (
 	"io"
 	"io/fs"
 	"math"
+	"sync"
 	"testing"
 
 	erofs "github.com/erofs/go-erofs"
@@ -208,5 +209,29 @@ func TestFileUnit_OpenMissingPath(t *testing.T) {
 	fsys := buildSeekReadAtFixture(t)
 	if _, err := fsys.Open("does/not/exist"); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("Open of missing path: err=%v, want fs.ErrNotExist", err)
+	}
+}
+
+func TestFileUnit_Close_RaceFreeWithFirstReadAt(t *testing.T) {
+	fsys := buildSeekReadAtFixture(t)
+	for trial := 0; trial < 50; trial++ {
+		f, err := fsys.Open("/seq-32k.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ra := f.(io.ReaderAt)
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, 256)
+			_, _ = ra.ReadAt(buf, 0)
+		}()
+		go func() {
+			defer wg.Done()
+			_ = f.Close()
+		}()
+		wg.Wait()
 	}
 }
