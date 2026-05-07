@@ -13,7 +13,7 @@ var errMkfsNotFound = errors.New("mkfs.erofs not found in $PATH")
 // errMkfsVersionUnknown means mkfs.erofs is in $PATH but lacks -V/--version
 // (older distro packages). CheckMkfsVersion treats it as "version unknown,
 // not below minimum" so tests still run.
-var errMkfsVersionUnknown = errors.New("mkfs.erofs version unknown")
+var errMkfsVersionUnknown = errors.New("mkfs.erofs version unknown (older binary without -V)")
 
 // CheckMkfsVersion returns (less, err): less = current<minimum (true if version
 // unknown). err is non-nil only if mkfs.erofs is missing or fails unexpectedly.
