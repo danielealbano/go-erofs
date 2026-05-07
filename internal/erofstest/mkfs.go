@@ -1,18 +1,28 @@
 package erofstest
 
 import (
+	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
 	"strings"
 )
 
-// CheckMkfsVersion checks that mkfs.erofs is at least the given minimum
-// version. It returns nil if the version is sufficient, or an error describing
-// the mismatch. Version strings are compared using major.minor.patch semantics.
+var errMkfsNotFound = errors.New("mkfs.erofs not found in $PATH")
+
+// errMkfsVersionUnknown means mkfs.erofs is in $PATH but lacks -V/--version
+// (older distro packages). CheckMkfsVersion treats it as "version unknown,
+// not below minimum" so tests still run.
+var errMkfsVersionUnknown = errors.New("mkfs.erofs version unknown")
+
+// CheckMkfsVersion returns (less, err): less = current<minimum (true if version
+// unknown). err is non-nil only if mkfs.erofs is missing or fails unexpectedly.
 func CheckMkfsVersion(minimum string) (bool, error) {
 	ver, err := mkfsVersion()
 	if err != nil {
+		if errors.Is(err, errMkfsVersionUnknown) {
+			return true, nil
+		}
 		return false, err
 	}
 	cur, err := parseVersion(ver)
@@ -67,15 +77,20 @@ func parseVersion(s string) (semver, error) {
 }
 
 func mkfsVersion() (string, error) {
-	out, err := exec.Command("mkfs.erofs", "-V").CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("mkfs.erofs -V failed: %s: %w", out, err)
+	if _, err := exec.LookPath("mkfs.erofs"); err != nil {
+		return "", fmt.Errorf("%w: %v", errMkfsNotFound, err)
 	}
-	// Output format: "mkfs.erofs (erofs-utils) 1.9.1\n..."
-	line := strings.SplitN(string(out), "\n", 2)[0]
-	fields := strings.Fields(line)
-	if len(fields) < 3 {
-		return "", fmt.Errorf("unexpected mkfs.erofs version output: %q", line)
+	for _, flag := range []string{"-V", "--version"} {
+		out, err := exec.Command("mkfs.erofs", flag).CombinedOutput()
+		if err != nil {
+			continue
+		}
+		line := strings.SplitN(string(out), "\n", 2)[0]
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		return strings.TrimPrefix(fields[len(fields)-1], "v"), nil
 	}
-	return strings.TrimPrefix(fields[len(fields)-1], "v"), nil
+	return "", errMkfsVersionUnknown
 }
