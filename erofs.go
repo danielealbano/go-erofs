@@ -823,11 +823,13 @@ func (i *image) Open(name string) (fs.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	b := file{img: i, name: basename, nid: nid, ftype: ftype}
+	// file contains sync.Once; construct in-place to avoid a copy.
 	if ftype.IsDir() {
-		return &dir{file: b}, nil
+		d := &dir{}
+		d.file = file{img: i, name: basename, nid: nid, ftype: ftype}
+		return d, nil
 	}
-	return &b, nil
+	return &file{img: i, name: basename, nid: nid, ftype: ftype}, nil
 }
 
 func (i *image) Stat(name string) (fs.FileInfo, error) {
@@ -906,22 +908,30 @@ func (i *image) Lstat(name string) (fs.FileInfo, error) {
 	return f.statInfo()
 }
 
+// file is the read-side handle for a regular file or symlink. Read/Seek
+// mutate offset and are NOT concurrent-safe; ReadAt does not touch offset
+// and IS concurrent-safe (with concurrent Read/Seek by one other goroutine,
+// and with Stat/Close which only release info.cached).
 type file struct {
 	img   *image
 	name  string
 	nid   uint64
 	ftype fs.FileMode
 
-	// Mutable fields, open file should not be accessed concurrently
-	offset int64  // current offset for read operations
-	info   *inode // cached inode
+	offset int64 // mutated by Read/Seek; not touched by ReadAt
+
+	infoOnce sync.Once
+	info     *inode
+	infoErr  error
 }
 
-func (b *file) readInfo() (ino *inode, err error) {
-	if b.info != nil {
-		return b.info, nil
-	}
+func (b *file) readInfo() (*inode, error) {
+	b.infoOnce.Do(b.resolveInode)
+	return b.info, b.infoErr
+}
 
+// resolveInode is invoked exactly once via infoOnce; sets b.info / b.infoErr.
+func (b *file) resolveInode() {
 	addr := b.img.metaStartPos() + int64(b.nid*disk.SizeInodeCompact)
 	blkSize := int32(1 << b.img.sb.BlkSizeBits)
 	blk := b.img.getBlock()
@@ -935,32 +945,33 @@ func (b *file) readInfo() (ino *inode, err error) {
 	}
 
 	defer func() {
-		v := recover()
-		if v != nil {
-			err = fmt.Errorf("file format error: %v", v)
+		if v := recover(); v != nil {
+			b.infoErr = fmt.Errorf("file format error: %v", v)
 		}
-		if err != nil {
+		if b.infoErr != nil {
 			b.img.putBlock(blk)
+			b.info = nil
 		}
-
 	}()
 
 	buf := blk.bytes()
-	_, err = b.img.meta.ReadAt(buf, addr)
-	if err != nil {
-		return nil, err
+	if _, err := b.img.meta.ReadAt(buf, addr); err != nil {
+		b.infoErr = err
+		return
 	}
 
 	var format, xcnt uint16
-	if _, err = binary.Decode(buf[:2], binary.LittleEndian, &format); err != nil {
-		return nil, err
+	if _, err := binary.Decode(buf[:2], binary.LittleEndian, &format); err != nil {
+		b.infoErr = err
+		return
 	}
 
 	layout := uint8((format & 0x0E) >> 1)
 	if format&0x01 == 0 {
 		var di disk.InodeCompact
 		if _, err := binary.Decode(buf[:disk.SizeInodeCompact], binary.LittleEndian, &di); err != nil {
-			return nil, err
+			b.infoErr = err
+			return
 		}
 		b.info = &inode{
 			name:        b.name,
@@ -980,8 +991,9 @@ func (b *file) readInfo() (ino *inode, err error) {
 		xcnt = di.XattrCount
 	} else {
 		var di disk.InodeExtended
-		if _, err = binary.Decode(buf[:disk.SizeInodeExtended], binary.LittleEndian, &di); err != nil {
-			return nil, err
+		if _, err := binary.Decode(buf[:disk.SizeInodeExtended], binary.LittleEndian, &di); err != nil {
+			b.infoErr = err
+			return
 		}
 		b.info = &inode{
 			name:        b.name,
@@ -1009,10 +1021,9 @@ func (b *file) readInfo() (ino *inode, err error) {
 	case b.info.inodeLayout == disk.LayoutFlatPlain || b.info.size == 0 || blk.end != blkSize:
 		b.img.putBlock(blk)
 	default:
-		// If the inode has trailing data used later, cache it
+		// If the inode has trailing data used later, cache it.
 		b.info.cached = blk
 	}
-	return b.info, nil
 }
 
 // statInfo reads the inode and builds a fileInfo with full stat data
@@ -1085,6 +1096,74 @@ func (b *file) Read(p []byte) (int, error) {
 		b.offset += int64(copied)
 
 		b.img.putBlock(blk)
+	}
+	return n, nil
+}
+
+// Seek implements [io.Seeker]. Mutates offset; not concurrent-safe.
+func (b *file) Seek(offset int64, whence int) (int64, error) {
+	var base int64
+	switch whence {
+	case io.SeekStart:
+		base = 0
+	case io.SeekCurrent:
+		base = b.offset
+	case io.SeekEnd:
+		fi, err := b.readInfo()
+		if err != nil {
+			return 0, err
+		}
+		base = fi.size
+	default:
+		return 0, fmt.Errorf("erofs: invalid whence %d: %w", whence, ErrInvalid)
+	}
+	// Signed overflow: same-sign operands with opposite-sign result.
+	newOffset := base + offset
+	if (offset > 0 && newOffset < base) || (offset < 0 && newOffset > base) {
+		return 0, fmt.Errorf("erofs: seek overflow base=%d offset=%d: %w", base, offset, ErrInvalid)
+	}
+	if newOffset < 0 {
+		return 0, fmt.Errorf("erofs: negative seek result %d: %w", newOffset, ErrInvalid)
+	}
+	b.offset = newOffset
+	return newOffset, nil
+}
+
+// ReadAt implements [io.ReaderAt]. Concurrent-safe; does not touch offset.
+func (b *file) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, fmt.Errorf("erofs: negative offset %d: %w", off, ErrInvalid)
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	fi, err := b.readInfo()
+	if err != nil {
+		return 0, err
+	}
+	if off >= fi.size {
+		return 0, io.EOF
+	}
+
+	var n int
+	pos := off
+	for len(p) > 0 {
+		if pos >= fi.size {
+			return n, io.EOF
+		}
+		blk, err := b.img.loadBlock(fi, pos)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return n, io.EOF
+			}
+			return n, err
+		}
+		buf := blk.bytes()
+		copied := copy(p, buf)
+		b.img.putBlock(blk)
+		n += copied
+		p = p[copied:]
+		pos += int64(copied)
 	}
 	return n, nil
 }
@@ -1208,13 +1287,15 @@ func (d *dir) ReadDir(n int) ([]fs.DirEntry, error) {
 			}
 
 			if i >= d.consumed && name != "." && name != ".." {
-				f := file{
+				// file contains sync.Once; construct in-place to avoid a copy.
+				e := &direntry{}
+				e.file = file{
 					img:   d.img,
 					name:  name,
 					nid:   dirents[0].Nid,
 					ftype: disk.EroFSFtypeToFileMode(dirents[0].FileType),
 				}
-				ents = append(ents, &direntry{f})
+				ents = append(ents, e)
 				d.consumed = i + 1
 
 				if n > 0 && len(ents) == n {
